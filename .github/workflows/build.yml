@@ -1,0 +1,129 @@
+name: TouchOS 2.0 — Build UF2
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  host-tests:
+    # These tests are useful diagnostics, but a host-test failure must not
+    # prevent the RP2040 firmware from being built and uploaded as an artifact.
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Find and extract TouchOS ZIP
+        id: project
+        shell: bash
+        run: |
+          set -euo pipefail
+          mapfile -t archives < <(find . -maxdepth 1 -type f -iname '*.zip' -print)
+          if [ "${#archives[@]}" -ne 1 ]; then
+            echo "Expected exactly one ZIP archive in the repository root; found ${#archives[@]}" >&2
+            printf 'Found: %s\n' "${archives[@]:-none}" >&2
+            exit 1
+          fi
+          mkdir -p extracted
+          unzip -q "${archives[0]}" -d extracted
+          mapfile -t cmake_files < <(find extracted -mindepth 2 -maxdepth 5 -type f -name CMakeLists.txt -print)
+          if [ "${#cmake_files[@]}" -ne 1 ]; then
+            echo "Expected one project CMakeLists.txt inside the ZIP; found ${#cmake_files[@]}" >&2
+            printf 'Found: %s\n' "${cmake_files[@]:-none}" >&2
+            exit 1
+          fi
+          project_dir="$(dirname "${cmake_files[0]}")"
+          echo "dir=$project_dir" >> "$GITHUB_OUTPUT"
+          echo "TouchOS project: $project_dir"
+
+      - name: Install host test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential python3-pil python3-numpy
+
+      - name: Run simulator, logic, storage, decoder and Pico-stub tests
+        working-directory: ${{ steps.project.outputs.dir }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod +x sim/*.sh
+          ./sim/build.sh
+          ./sim/test_logic_main.sh
+          ./sim/test_storage.sh
+          ./sim/check_pico.sh
+          ./build/fat_test format build/demo.img
+          python3 tools/make_demo_fs.py build/demo.img
+          mkdir -p out
+          ./build/sim out build/demo.img
+          ./build/sim fuzz 2 build/demo.img
+
+  firmware:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Find and extract TouchOS ZIP
+        id: project
+        shell: bash
+        run: |
+          set -euo pipefail
+          mapfile -t archives < <(find . -maxdepth 1 -type f -iname '*.zip' -print)
+          if [ "${#archives[@]}" -ne 1 ]; then
+            echo "Expected exactly one ZIP archive in the repository root; found ${#archives[@]}" >&2
+            printf 'Found: %s\n' "${archives[@]:-none}" >&2
+            exit 1
+          fi
+          mkdir -p extracted
+          unzip -q "${archives[0]}" -d extracted
+          mapfile -t cmake_files < <(find extracted -mindepth 2 -maxdepth 5 -type f -name CMakeLists.txt -print)
+          if [ "${#cmake_files[@]}" -ne 1 ]; then
+            echo "Expected one project CMakeLists.txt inside the ZIP; found ${#cmake_files[@]}" >&2
+            printf 'Found: %s\n' "${cmake_files[@]:-none}" >&2
+            exit 1
+          fi
+          project_dir="$(dirname "${cmake_files[0]}")"
+          echo "dir=$project_dir" >> "$GITHUB_OUTPUT"
+          echo "TouchOS project: $project_dir"
+
+      - name: Install ARM toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake gcc-arm-none-eabi libnewlib-arm-none-eabi build-essential
+
+      - name: Install Raspberry Pi Pico SDK 2.1.1 and TinyUSB
+        run: |
+          git clone --depth 1 --branch 2.1.1 https://github.com/raspberrypi/pico-sdk "$HOME/pico-sdk"
+          git -C "$HOME/pico-sdk" submodule update --init --depth 1 lib/tinyusb
+
+      - name: Build RP2040 firmware
+        working-directory: ${{ steps.project.outputs.dir }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PICO_SDK_PATH="$HOME/pico-sdk"
+          cmake -B build-fw -S .
+          cmake --build build-fw --parallel "$(nproc)"
+          arm-none-eabi-size build-fw/touchos.elf
+
+      - name: Check firmware size (must be below 1 MB)
+        working-directory: ${{ steps.project.outputs.dir }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          size="$(stat -c %s build-fw/touchos.bin)"
+          echo "Firmware size: ${size} bytes"
+          test "$size" -lt 1000000
+
+      - name: Publish UF2 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: TouchOS-2.0-UF2
+          path: ${{ steps.project.outputs.dir }}/build-fw/touchos.uf2
+          if-no-files-found: error
+          compression-level: 0
